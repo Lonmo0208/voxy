@@ -247,7 +247,11 @@ dependencies {
 
     {
         var (_, mr, ver, _2) = findSodiumVersion()
-        if (mr) {
+        var localSodium = project.findProperty("sodium_jar")
+        if (localSodium != null) {
+            //Local build of sodium, used for testing against unreleased/user modified versions
+            implementation files(localSodium)
+        } else if (mr) {
             implementation "maven.modrinth:sodium:${ver}"
         } else {
             implementation "net.caffeinemc:sodium-fabric:${ver}"

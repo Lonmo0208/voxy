@@ -22,6 +22,7 @@ public class VoxyClient implements ClientModInitializer {
     private static FileLock EXCLUSIVE_LOCK;
     public static void initVoxyClient() {
         Capabilities.init();//Ensure clinit is called
+        DebugAutoShot.init();
 
         if (Capabilities.INSTANCE.hasBrokenDepthSampler) {
             Logger.error("AMD broken depth sampler detected, voxy does not work correctly and has been disabled, this will hopefully be fixed in the future");
