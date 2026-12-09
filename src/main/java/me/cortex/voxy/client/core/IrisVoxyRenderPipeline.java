@@ -11,6 +11,7 @@ import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRende
 import me.cortex.voxy.client.core.rendering.util.DepthFramebuffer;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
+import me.cortex.voxy.common.Logger;
 import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL30;
@@ -40,7 +41,12 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         super(properties, nodeManager, nodeCleaner, traversal, frexSupplier, data.shouldDeferTranslucency());
         this.data = data;
         if (this.data.thePipeline != null) {
-            throw new IllegalStateException("Pipeline data already bound");
+            // Normally the previous pipeline for this data was freed by its render system's shutdown.
+            // With Immersive Portals switching between dimensions inside one frame, a render system can
+            // still be alive (or its shutdown interleaved) when a new engine is created for the same
+            // dimension. Taking over the binding keeps rendering alive instead of failing the whole
+            // frame (or disabling Iris shaders globally).
+            Logger.warn("Pipeline data already bound (" + this.data.thePipeline + "), taking over the binding");
         }
         this.data.thePipeline = this;
 
@@ -87,7 +93,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void free() {
         if (this.data.thePipeline != this) {
-            throw new IllegalStateException();
+            // Another pipeline took over this data (see the constructor's take-over path), or this was
+            // freed twice. Either way, clear the binding so the next pipeline can take over cleanly.
+            Logger.warn("Freeing pipeline that no longer owns its data (" + this.data.thePipeline + ")");
         }
         this.data.thePipeline = null;
 
