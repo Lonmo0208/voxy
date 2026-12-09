@@ -1080,7 +1080,10 @@ public class NodeManager {
         int nodeType = nodeId&NODE_TYPE_MSK;
         nodeId &= NODE_ID_MSK;
         if (nodeType == NODE_TYPE_REQUEST) {
-            Logger.error("Tried processing request for pos: " + WorldEngine.pprintPos(pos) + " but its type was a request, ignoring!");
+            // A request for this position is already in flight. The occlusion traverser re-submits
+            // positions whose data has not arrived yet, so this happens routinely (especially in large
+            // or slowly generating dimensions) and is not an error.
+            Logger.debug("Ignoring duplicate request for pos: " + WorldEngine.pprintPos(pos) + " (already in flight)");
             return;
         } else if (nodeType != NODE_TYPE_LEAF && nodeType != NODE_TYPE_INNER ) {
             throw new IllegalStateException("Unknown node type: " + nodeType);

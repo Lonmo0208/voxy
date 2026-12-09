@@ -80,6 +80,23 @@ public class Logger {
         LOGGER.warn((INSERT_CLASS?("["+callClsName()+"]: "):"") + Stream.of(args).map(Logger::objToString).collect(Collectors.joining(" ")), throwable);
     }
 
+    /**
+     * Diagnostics that can legitimately happen every frame (e.g. a node being re-requested while its
+     * data is still in flight). Never shows in the HUD and is hidden unless debug logging is enabled.
+     */
+    public static void debug(Object... args) {
+        if (SHUTUP || !org.slf4j.LoggerFactory.getLogger("Voxy").isDebugEnabled()) {
+            return;
+        }
+        Throwable throwable = null;
+        for (var i : args) {
+            if (i instanceof Throwable) {
+                throwable = (Throwable) i;
+            }
+        }
+        LOGGER.debug((INSERT_CLASS?("["+callClsName()+"]: "):"") + Stream.of(args).map(Logger::objToString).collect(Collectors.joining(" ")), throwable);
+    }
+
     public static String info(Object... args) {
         if (SHUTUP||SHUTUP_INFO) {
             return "";
