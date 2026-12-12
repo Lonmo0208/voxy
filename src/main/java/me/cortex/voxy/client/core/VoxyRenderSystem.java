@@ -28,6 +28,7 @@ import me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.core.util.GPUTiming;
 import me.cortex.voxy.client.core.util.IrisUtil;
+import me.cortex.voxy.client.core.util.VoxyPortalViewUtil;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.util.GlobalCleaner;
@@ -35,6 +36,8 @@ import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import net.caffeinemc.mods.sodium.client.util.FogParameters;
 import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 import net.minecraft.network.chat.Component;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
@@ -56,6 +59,12 @@ import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER_BINDING;
 public class VoxyRenderSystem {
     private final WorldEngine worldIn;
 
+    /**
+     * Dimension this engine belongs to; set by the LevelRenderer mixin that created this system.
+     * Used to keep destination-dimension LOD drawing confined to actual portal views.
+     */
+    public ResourceKey<Level> voxyDimensionKey;
+
     private final ModelBakerySubsystem modelService;
     private final RenderGenerationService renderGen;
     private final IGeometryData geometryData;
@@ -75,6 +84,54 @@ public class VoxyRenderSystem {
 
     private final AbstractRenderPipeline pipeline;
     private final RenderProperties properties;
+
+    /**
+     * True when this system draws through the shaderpack integration (IrisVoxyRenderPipeline).
+     * RenderPipelineFactory silently falls back to the unlit NormalRenderPipeline when the Iris
+     * pipeline is momentarily unavailable at creation time; a system created in such a window
+     * keeps drawing pale, unlit LOD until it is rebuilt (the "ghost terrain that follows the
+     * camera and only F3+A clears" report). Callers (Seamless Portals) use this to detect the
+     * degraded state and rebuild with the slot prepared.
+     */
+    public boolean voxy$isIrisPipeline() {
+        return this.pipeline instanceof IrisVoxyRenderPipeline;
+    }
+
+    /**
+     * The Iris pipeline data this system draws through, or {@code null} when it uses the unlit
+     * Normal pipeline. Callers compare this by IDENTITY with the data of the currently bound
+     * Iris pipeline: after a shader reload destroys/recreates the pipeline, the old data objects
+     * are dangling (their GL targets are freed and their ids recyclable), so "the old data still
+     * owns a Voxy pipeline" is NOT evidence of health -- identity with the live slot is.
+     */
+    public @Nullable Object voxy$getIrisPipelineData() {
+        if (this.pipeline instanceof IrisVoxyRenderPipeline ivp) {
+            return ivp._getData();
+        }
+        return null;
+    }
+
+    /**
+     * Try to switch this system's Iris pipeline data IN PLACE (no system rebuild, shaders reused).
+     * Returns false when the system is not on the Iris pipeline or the new data is incompatible
+     * (different pack/patches); callers then fall back to the shutdown+rebuild path.
+     * See {@link IrisVoxyRenderPipeline#voxy$rebind(IrisVoxyRenderPipelineData)}.
+     */
+    public boolean voxy$tryRebind(@Nullable Object newData) {
+        if (!(this.pipeline instanceof IrisVoxyRenderPipeline ivp)) {
+            return false;
+        }
+        if (!(newData instanceof me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData nd)) {
+            return false;
+        }
+        try {
+            return ivp.voxy$rebind(nd);
+        }
+        catch (Throwable t) {
+            me.cortex.voxy.common.Logger.warn("Voxy pipeline rebind failed; falling back to rebuild: " + t);
+            return false;
+        }
+    }
 
     private static AbstractSectionRenderer.Factory<?,? extends IGeometryData> getRenderBackendFactory() {
         //TODO: need todo a thing where selects optimal section render based on if supports the pipeline and geometry data type
@@ -252,6 +309,17 @@ public class VoxyRenderSystem {
 
 
     public void renderOpaque(Viewport<?> viewport, int sourceDepthTexture, int sourceColourTexture) {
+        // Gate FIRST: this system must not touch ANYTHING (LOD pipeline, bound-outline/FREX
+        // shadows, depth bounding buffer) unless the player is really viewing this dimension.
+        // The bound-outline renderer ran BEFORE this position in an earlier revision, which let
+        // a stale-installed destination system paint its transparent, colorless bound geometry
+        // across the main view ("眼睛糊到脏东西" residue; only a chunk reload clears the section
+        // stream) while the actual LOD underneath was correctly blocked -- the observed
+        // "LOD 不加载 + 残留" pair from one misplaced guard.
+        if (!VoxyPortalViewUtil.shouldRender(this.voxyDimensionKey)) {
+            return;
+        }
+
         if (viewport == null) {
             return;
         }
@@ -315,12 +383,11 @@ public class VoxyRenderSystem {
         }
         TimingStatistics.E.stop();
 
-
         GPUTiming.INSTANCE.marker();
-        //The entire rendering pipeline (excluding the chunkbound thing)
+        // The entire rendering pipeline (excluding the bound-outline thing). The shouldRender gate
+        // at the top of this method already decided this system may draw at all; here it draws.
         this.pipeline.runPipeline(viewport, sourceDepthTexture, sourceColourTexture, scrWidth, scrHeight);
         GPUTiming.INSTANCE.marker();
-
 
         TimingStatistics.main.stop();
         TimingStatistics.postDynamic.start();

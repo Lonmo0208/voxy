@@ -42,6 +42,18 @@ import static org.lwjgl.opengl.GL33C.glBindSampler;
 import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER;
 
 public class IrisVoxyRenderPipelineData {
+    /**
+     * All live Voxy render systems drawing through this data, in creation order. Normally one
+     * (the main view). Seamless Portals legitimately runs a SECOND system for the same pipeline
+     * while a portal view of another world is rendered (the dest system draws only inside the
+     * dest pass; the aperture stamp confines it to the portal). Both systems share the SAME
+     * pipeline data (programs, draw targets), which is safe: per-system GL state (fb, uniform
+     * buffer, shaders) lives in {@link IrisVoxyRenderPipeline}, not here. Ownership is therefore
+     * refcounted instead of exclusive.
+     */
+    private final java.util.Set<IrisVoxyRenderPipeline> owners =
+        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /** First (usually main-view) owner; kept for diagnostics/back-compat. */
     public IrisVoxyRenderPipeline thePipeline;
     public final int[] opaqueDrawTargets;
     public final int[] translucentDrawTargets;
@@ -77,6 +89,30 @@ public class IrisVoxyRenderPipelineData {
         this.useDynamicFarPlane = patch.useDynamicFarPlane();
     }
 
+    /** Register a render system as an owner of this data. Thread: render thread only. */
+    public synchronized void voxy$addOwner(IrisVoxyRenderPipeline pipeline) {
+        this.owners.add(pipeline);
+        if (this.thePipeline == null) {
+            this.thePipeline = pipeline;
+        }
+    }
+
+    /** Unregister a render system; the data becomes unbound once the last owner leaves. */
+    public synchronized void voxy$removeOwner(IrisVoxyRenderPipeline pipeline) {
+        this.owners.remove(pipeline);
+        if (this.thePipeline == pipeline) {
+            this.thePipeline = this.owners.isEmpty() ? null : this.owners.iterator().next();
+        }
+    }
+
+    public synchronized boolean voxy$isOwned() {
+        return !this.owners.isEmpty();
+    }
+
+    public synchronized int voxy$ownerCount() {
+        return this.owners.size();
+    }
+
     public SSBOSet getSsboSet() {
         return this.ssboSet;
     }
@@ -96,6 +132,38 @@ public class IrisVoxyRenderPipelineData {
     }
     public String translucentFragPatch() {
         return this.translucentPatch;
+    }
+
+    /**
+     * True when {@code other} was built from the SAME shader patches and pipeline flags, so a live
+     * {@link IrisVoxyRenderPipeline} can switch to it WITHOUT recompiling its shaders.
+     *
+     * <p>This is what makes role switches cheap: when a dimension shares an Iris pipeline with the
+     * portal destination (dimension-type skybox remapping, e.g. Twilight Forest &lt;-&gt; overworld),
+     * the main and portal-destination pipeline instances come from the same ProgramSet and produce
+     * byte-identical voxy patches -- only the render targets differ. A render system crossing the
+     * portal swaps its data instance in place (IrisVoxyRenderPipeline#voxy$rebind) instead of being
+     * destroyed and rebuilt (which recompiled every voxy shader and caused the per-crossing LOD
+     * reload stutter).
+     */
+    public boolean voxy$compatibleWith(IrisVoxyRenderPipelineData other) {
+        if (other == this) {
+            return true;
+        }
+        if (other == null) {
+            return false;
+        }
+        return this.opaquePatch.equals(other.opaquePatch)
+            && this.translucentPatch.equals(other.translucentPatch)
+            && java.util.Objects.equals(this.TAA, other.TAA)
+            && this.renderToVanillaDepth == other.renderToVanillaDepth
+            && this.useViewportDims == other.useViewportDims
+            && this.deferTranslucency == other.deferTranslucency
+            && this.skipShaderDepthHackFix == other.skipShaderDepthHackFix
+            && this.useDynamicFarPlane == other.useDynamicFarPlane
+            && java.util.Arrays.equals(this.resolutionScale, other.resolutionScale)
+            && this.opaqueDrawTargets.length == other.opaqueDrawTargets.length
+            && this.translucentDrawTargets.length == other.translucentDrawTargets.length;
     }
 
 

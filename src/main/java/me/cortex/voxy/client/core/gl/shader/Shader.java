@@ -201,34 +201,70 @@ public class Shader extends TrackedObject {
         }
 
         private static int createShader(ShaderType type, String src) {
-            int shader = GL20C.glCreateShader(type.gl);
-            {//https://github.com/CaffeineMC/sodium/blob/fc42a7b19836c98a35df46e63303608de0587ab6/src/main/java/me/jellysquid/mods/sodium/client/gl/shader/ShaderWorkarounds.java
-                long ptr = MemoryUtil.memAddress(MemoryUtil.memUTF8(src, true));
-                try (var stack = MemoryStack.stackPush()) {
-                    GL20C.nglShaderSource(shader, 1, stack.pointers(ptr).address0(), 0);
+            String attemptSrc = src;
+            // Self-healing pass for shaderpack patch assembly: a shaderpack's Voxy/DH program
+            // gets its uniform list preprocessed per MC_VERSION, but the included library code
+            // may still reference an identifier whose declaration was version-gated away
+            // (measured: ComplementaryUnbound 5.10.1 on MC 26.3 -- volumetricLight.glsl uses
+            // inIceCaves inside the SULFUR_CAVE_FOG block, while uniforms.glsl only declares it
+            // for MC >= 26.4, and the LOD assembly does not include uniforms.glsl at all).
+            // The driver names the exact identifier; supplying a zero-initialised global for it
+            // is exactly what the pack's own fallback does, and only this patch program is
+            // affected. Bounded to a few identifiers and two attempts.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                int shader = GL20C.glCreateShader(type.gl);
+                {//https://github.com/CaffeineMC/sodium/blob/fc42a7b19836c98a35df46e63303608de0587ab6/src/main/java/me/jellysquid/mods/sodium/client/gl/shader/ShaderWorkarounds.java
+                    long ptr = MemoryUtil.memAddress(MemoryUtil.memUTF8(attemptSrc, true));
+                    try (var stack = MemoryStack.stackPush()) {
+                        GL20C.nglShaderSource(shader, 1, stack.pointers(ptr).address0(), 0);
+                    }
+                    MemoryUtil.nmemFree(ptr);
                 }
-                MemoryUtil.nmemFree(ptr);
-            }
-            GL20C.glCompileShader(shader);
-            String log = GL20C.glGetShaderInfoLog(shader);
+                GL20C.glCompileShader(shader);
+                String log = GL20C.glGetShaderInfoLog(shader);
 
-            if (!log.isEmpty()) {
-                Logger.warn(log);
-            }
+                if (!log.isEmpty()) {
+                    Logger.warn(log);
+                }
 
-            int result = GL20C.glGetShaderi(shader, GL20C.GL_COMPILE_STATUS);
+                int result = GL20C.glGetShaderi(shader, GL20C.GL_COMPILE_STATUS);
 
-            if (result != GL20C.GL_TRUE) {
+                if (result == GL20C.GL_TRUE) {
+                    return shader;
+                }
+
                 GL20C.glDeleteShader(shader);
-                try {
-                    Files.writeString(Path.of("SHADER_DUMP.txt"), src);
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-                throw new RuntimeException("Shader compilation failed of type " + type.name() + ", see log for details, dumped shader");
-            }
 
-            return shader;
+                // Collect "'X' : undeclared identifier" names and inject zero-initialised globals.
+                java.util.LinkedHashSet<String> undeclared = new java.util.LinkedHashSet<>();
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("'([A-Za-z_][A-Za-z0-9_]*)'\\s*:\\s*undeclared identifier")
+                    .matcher(log);
+                while (m.find() && undeclared.size() < 16) {
+                    undeclared.add(m.group(1));
+                }
+                if (undeclared.isEmpty() || attempt == 1) {
+                    try {
+                        Files.writeString(Path.of("SHADER_DUMP.txt"), attemptSrc);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                    throw new RuntimeException("Shader compilation failed of type " + type.name() + ", see log for details, dumped shader");
+                }
+
+                StringBuilder inject = new StringBuilder();
+                for (String name : undeclared) {
+                    inject.append("float ").append(name).append(" = 0.0;\n");
+                }
+                Logger.warn("Injecting declarations for undeclared identifiers "
+                    + undeclared + " and retrying the " + type.name() + " shader");
+                // Insert right after the #version line so the declarations precede all user code.
+                int vIdx = attemptSrc.indexOf('\n');
+                attemptSrc = vIdx == -1
+                    ? inject + attemptSrc
+                    : attemptSrc.substring(0, vIdx + 1) + inject + attemptSrc.substring(vIdx + 1);
+            }
+            throw new IllegalStateException("unreachable");
         }
     }
 }

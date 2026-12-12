@@ -294,6 +294,13 @@ dependencies {
 
     //compileOnly("maven.modrinth:flashback:VaqZB1DF")
     compileOnly("io.github.douira:glsl-transformer:3.0.0-pre3")
+
+    // Seamless Portals integration: compile-only so the mod stays optional at runtime.
+    // Typed PortalRendering calls live behind availability checks; without the jar the
+    // integration degrades to "no portal view" instead of failing to load.
+    if (project.hasProperty("sp_jar")) {
+        compileOnly files(project.local_sp)
+    }
 }
 
 

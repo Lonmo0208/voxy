@@ -29,7 +29,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     private static final int BASE_BUFFER_BINDING_INDEX = 10;//TODO make ths binding point... not randomly 10
     private static final int BASE_SAMPLER_BINDING_INDEX = 6;//TODO make ths binding point... not randomly 6
 
-    private final IrisVoxyRenderPipelineData data;
+    /** Mutable: a role switch (portal crossing between shared-pipeline dimensions) rebinds it. */
+    private IrisVoxyRenderPipelineData data;
     private final FullscreenBlit depthBlit;
     public final DepthFramebuffer fbTranslucent = new DepthFramebuffer(this.fb.getFormat());
 
@@ -40,15 +41,14 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     public IrisVoxyRenderPipeline(RenderProperties properties, IrisVoxyRenderPipelineData data, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier) {
         super(properties, nodeManager, nodeCleaner, traversal, frexSupplier, data.shouldDeferTranslucency());
         this.data = data;
+        // Refcounted ownership: a second render system may legitimately draw through the SAME
+        // pipeline data while a portal destination view is rendered (Seamless Portals). Both
+        // share the pack's programs/draw targets; per-system GL state lives in this object.
         if (this.data.thePipeline != null) {
-            // Normally the previous pipeline for this data was freed by its render system's shutdown.
-            // With Immersive Portals switching between dimensions inside one frame, a render system can
-            // still be alive (or its shutdown interleaved) when a new engine is created for the same
-            // dimension. Taking over the binding keeps rendering alive instead of failing the whole
-            // frame (or disabling Iris shaders globally).
-            Logger.warn("Pipeline data already bound (" + this.data.thePipeline + "), taking over the binding");
+            Logger.warn("Pipeline data already bound (" + this.data.thePipeline
+                + "), sharing the binding (owners=" + (this.data.voxy$ownerCount() + 1) + ")");
         }
-        this.data.thePipeline = this;
+        this.data.voxy$addOwner(this);
 
         //Bind the drawbuffers
         var oDT = this.data.opaqueDrawTargets;
@@ -85,6 +85,54 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         this.depthBlit = new FullscreenBlit(properties, "voxy:post/blit_texture_depth_cutout.frag");
     }
 
+    /**
+     * Switch this live pipeline to another data instance of the SAME pack program set (identical
+     * voxy patches), re-attaching the framebuffers to the new render targets but KEEPING every
+     * compiled shader. Used on portal crossings between dimensions that share one Iris pipeline
+     * (dimension-type skybox remapping, e.g. Twilight Forest &lt;-&gt; overworld): the render system
+     * changes role (main view &lt;-&gt; portal destination) and must draw into the role's targets, but
+     * rebuilding the system recompiled all voxy shaders and caused the per-crossing LOD reload
+     * stutter. Rejects incompatible data (different pack/patches) so callers fall back to a rebuild.
+     *
+     * @return true when the rebind happened (this object now draws the new targets).
+     */
+    public boolean voxy$rebind(IrisVoxyRenderPipelineData newData) {
+        if (newData == this.data) {
+            return true;
+        }
+        if (newData == null || !this.data.voxy$compatibleWith(newData)) {
+            return false;
+        }
+
+        // Ownership moves to the new data (the old one may become free; refcounted).
+        this.data.voxy$removeOwner(this);
+        newData.voxy$addOwner(this);
+        this.data = newData;
+
+        // Re-attach the color attachments to the new targets. The per-system depth/stencil and the
+        // shader/uniform buffers are independent of the data instance and stay as they are.
+        int[] oDT = newData.opaqueDrawTargets;
+        int[] binding = new int[oDT.length];
+        for (int i = 0; i < oDT.length; i++) {
+            binding[i] = GL30.GL_COLOR_ATTACHMENT0 + i;
+            glNamedFramebufferTexture(this.fb.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0 + i, oDT[i], 0);
+        }
+        glNamedFramebufferDrawBuffers(this.fb.framebuffer.id, binding);
+
+        int[] tDT = newData.translucentDrawTargets;
+        binding = new int[tDT.length];
+        for (int i = 0; i < tDT.length; i++) {
+            binding[i] = GL30.GL_COLOR_ATTACHMENT0 + i;
+            glNamedFramebufferTexture(this.fbTranslucent.framebuffer.id, GL30.GL_COLOR_ATTACHMENT0 + i, tDT[i], 0);
+        }
+        glNamedFramebufferDrawBuffers(this.fbTranslucent.framebuffer.id, binding);
+
+        this.fb.framebuffer.verify();
+        this.fbTranslucent.framebuffer.verify();
+        Logger.info("Rebound voxy iris pipeline to a new pipeline data instance (role switch, shaders reused)");
+        return true;
+    }
+
     @Override
     public void setupExtraModelBakeryData(ModelBakerySubsystem modelService) {
         modelService.factory.setCustomBlockStateMapping(WorldRenderingSettings.INSTANCE.getBlockStateIds());
@@ -92,12 +140,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
 
     @Override
     public void free() {
-        if (this.data.thePipeline != this) {
-            // Another pipeline took over this data (see the constructor's take-over path), or this was
-            // freed twice. Either way, clear the binding so the next pipeline can take over cleanly.
-            Logger.warn("Freeing pipeline that no longer owns its data (" + this.data.thePipeline + ")");
-        }
-        this.data.thePipeline = null;
+        // Refcounted: the data stays bound while other systems (a portal dest view) still draw
+        // through it; it becomes free when the last owner is released.
+        this.data.voxy$removeOwner(this);
 
         this.depthBlit.delete();
         this.fbTranslucent.free();

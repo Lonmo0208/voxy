@@ -93,6 +93,7 @@ public abstract class MixinLevelRenderer implements IVoxyRenderSystemHolder {
         if (instance == null) throw new IllegalStateException();//in theory this could be null if is like in a test suit or something
         try {
             this.renderer = new VoxyRenderSystem(world, instance.getServiceManager());
+            this.renderer.voxyDimensionKey = this.identifier.key;
         } catch (RuntimeException e) {
             if (IrisUtil.irisShaderPackEnabled()) {
                 IrisUtil.disableIrisShaders();
